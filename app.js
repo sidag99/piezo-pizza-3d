@@ -3,12 +3,15 @@ import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import * as CANNON from "cannon-es";
 const $ = (id) => document.getElementById(id),
+  setIf = (el, k, v) => el[k] !== v && (el[k] = v), // page writes only when the value changes (each write makes the browser lay the page out again)
   stage = $("stage");
 const ROBOT = await (await fetch("robot.json")).json(),
   C = await (await fetch("cams.json")).json();
 // ---------------- renderer, scene, light ----------------
-const r = new THREE.WebGLRenderer({ antialias: true });
-r.setPixelRatio(Math.min(2, devicePixelRatio));
+// on a retina screen the pixels are already small: 4x antialiasing there would cost a lot of memory (the canvas held 4 times over) for little to see
+const r = new THREE.WebGLRenderer({ antialias: devicePixelRatio < 1.5 });
+let PR = Math.min(1.5, devicePixelRatio); // 1.5 on a retina screen: sharp still, with about half the pixels of 2. Lowered at run time if frames come too slowly (see frame())
+r.setPixelRatio(PR);
 r.shadowMap.enabled = true;
 r.shadowMap.autoUpdate = false;
 r.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -32,7 +35,7 @@ const key = new THREE.DirectionalLight(0xffffff, 2.0);
 key.position.set(0.12, 0.05, 1.6);
 key.shadow.radius = 6;
 key.castShadow = true;
-key.shadow.mapSize.set(4096, 4096);
+key.shadow.mapSize.set(2048, 2048); // the light covers 1.6 m: under 1 mm a texel, with a quarter of the memory of 4096
 Object.assign(key.shadow.camera, { left: -0.8, right: 0.8, top: 0.8, bottom: -0.8, near: 0.8, far: 2.2 });
 key.shadow.bias = -0.0002;
 key.shadow.normalBias = 0.003;
@@ -692,6 +695,25 @@ function floorGuard(it) {
     if (it.body.velocity.z < 0) it.body.velocity.z = 0;
   }
 }
+// a tool lying still can jitter on its boxes (the solver: spins of up to ~2 rad/s that move it under 0.1 mm), so the speed test never lets it sleep,
+// and the page keeps simulating and redrawing a still picture. Still to the eye for half a second (0.5 mm, ~0.5°): asleep. Anything that touches it wakes it as before
+function restCheck(it) {
+  const b = it.body;
+  if (it.state !== "mat" || it === drag?.it || b.type !== CANNON.Body.DYNAMIC || !b.world || b.sleepState === CANNON.Body.SLEEPING) return (it.rest = null);
+  const r = it.rest;
+  if (!r || b.position.distanceTo(r.p) > 0.0005 || Math.abs(b.quaternion.x * r.q.x + b.quaternion.y * r.q.y + b.quaternion.z * r.q.z + b.quaternion.w * r.q.w) < 0.99999) {
+    it.rest = { p: b.position.clone(), q: b.quaternion.clone(), t: world.time };
+    return;
+  }
+  if (world.time - r.t > 0.5) {
+    b.position.copy(r.p); // back to where it settled, so its picture is exactly the one it rests in
+    b.quaternion.copy(r.q);
+    b.velocity.setZero();
+    b.angularVelocity.setZero();
+    b.sleep();
+    it.rest = null;
+  }
+}
 const toolM = (it) => {
   const b = it.body;
   return new THREE.Matrix4()
@@ -922,6 +944,7 @@ quadScene.add(
     }),
   ),
 );
+const COOL = new THREE.Color(0.1, 0.1, 0.1); // the cold background, as heat
 function renderThermal() {
   const swaps = [];
   sc.traverse((o) => {
@@ -934,7 +957,7 @@ function renderThermal() {
   });
   const bg = sc.background,
     fog = sc.fog;
-  sc.background = new THREE.Color(0.1, 0.1, 0.1);
+  sc.background = COOL;
   sc.fog = null;
   r.setRenderTarget(heatRT);
   r.render(sc, cams.thermal);
@@ -2338,6 +2361,7 @@ function physics(dt) {
   });
   world.step(1 / 240, dt, 12);
   items.forEach(floorGuard);
+  items.forEach(restCheck);
   let replans = 1;
   items.forEach((it) => {
     if (it.state !== "mat") return;
@@ -2605,6 +2629,95 @@ let CW = 0,
   camsOn = true;
 const bx = $("boxes"),
   g2 = bx.getContext("2d");
+// the camera insets: each drawn into its own small picture when due, and copied onto the canvas every frame.
+// The picture keeps the scene's light values; the copy tone-maps it as the canvas would, with the background (left clear) put back in its screen colour
+const insetRT = {},
+  blitScene = new THREE.Scene(),
+  blit = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.ShaderMaterial({
+      uniforms: { tex: { value: null }, bg: { value: sc.background.clone().convertLinearToSRGB() } },
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: "varying vec2 v; void main(){ v = uv; gl_Position = vec4(position.xy, 0., 1.); }",
+      fragmentShader: `uniform sampler2D tex; uniform vec3 bg; varying vec2 v;
+  void main(){ vec4 c = texture2D(tex, v); gl_FragColor = vec4(c.a > .004 ? c.rgb / c.a : vec3(0.), 1.);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+  gl_FragColor.rgb = mix(bg, gl_FragColor.rgb, clamp(c.a, 0., 1.)); }`,
+    }),
+  );
+blit.frustumCulled = false;
+blitScene.add(blit);
+const clearCol = new THREE.Color();
+function makeInsets() {
+  CAMS.forEach(([n]) => {
+    if (n === "thermal") return;
+    insetRT[n]?.dispose();
+    insetRT[n] = new THREE.WebGLRenderTarget(Math.round(camW * PR), Math.round(camH * PR), { type: THREE.HalfFloatType, samples: devicePixelRatio < 1.5 ? 4 : 0 });
+  });
+  insetDirty = thermDirty = true;
+}
+function toInset(n) {
+  const b = bodies[n],
+    bg = sc.background,
+    ca = r.getClearAlpha();
+  r.getClearColor(clearCol);
+  b.visible = false;
+  sc.background = null;
+  r.setClearColor(0x000000, 0);
+  r.setRenderTarget(insetRT[n]);
+  r.render(sc, cams[n]);
+  r.setRenderTarget(null);
+  r.setClearColor(clearCol, ca);
+  sc.background = bg;
+  b.visible = true;
+}
+// where inset i sits: x and y from the canvas's bottom left (for WebGL), and its top in page terms (for the boxes)
+const insetAt = (i) => {
+    const col = i % 2,
+      row = Math.floor(i / 2),
+      x = 10 + col * (camW + 6),
+      yTop = CH_ - 10 - (2 - row) * camH - (1 - row) * 6;
+    return [x, CH_ - yTop - camH, yTop];
+  },
+  insetBox = (i) => [insetAt(i)[0], insetAt(i)[2]];
+// a number that changes whenever anything visible moves, appears, disappears or fades; and one for the view
+function sceneSig() {
+  let s = 0,
+    k = 1;
+  sc.traverseVisible((o) => {
+    const e = o.matrixWorld.elements;
+    s += k * (e[0] + e[1] * 1.3 + e[2] * 1.7 + e[4] * 2.3 + e[5] * 2.9 + e[6] * 3.3 + e[12] * 3.1 + e[13] * 3.7 + e[14] * 4.3);
+    if (o.material?.transparent) s += k * (o.material.opacity + o.material.color.r * 0.71 + o.material.color.g * 0.29); // fades, and the drop marker turning red or green
+    k += 0.37;
+  });
+  return s;
+}
+function viewSig() {
+  const e = (RIDE[view] ? cams[RIDE[view]] : cam).matrixWorld.elements;
+  return e[0] + e[1] * 1.3 + e[2] * 1.7 + e[4] * 2.3 + e[5] * 2.9 + e[6] * 3.3 + e[12] * 3.1 + e[13] * 3.7 + e[14] * 4.3 + CW * 5.1 + CH_ * 5.3 + PR * 7 + VIEWS.findIndex((v) => v[0] === view) * 11 + (mainBoxes ? 13 : 0) + (camsOn ? 17 : 0);
+}
+let lastObj = NaN,
+  lastView = NaN,
+  insetDirty = true,
+  thermDirty = true,
+  slowT = 0,
+  slowMs = 16,
+  slowAt = 0;
+// frames drawn back to back that come slower than ~26 a second for a while (a weak graphics chip): draw fewer pixels, a quarter step at a time, down to one per screen point
+function slowCheck(now) {
+  if (slowT && now - slowT < 250) slowMs += (now - slowT - slowMs) * 0.05;
+  slowT = now;
+  if (PR > 1 && slowMs > 38 && now > 8000 && now - slowAt > 2500) {
+    PR = Math.max(1, PR - 0.25);
+    r.setPixelRatio(PR);
+    resize();
+    slowAt = now;
+    slowMs = 16;
+  }
+}
+let camRect = null; // where the insets sit on the boxes canvas (for the hole in the main view's boxes)
 function resize() {
   CW = stage.clientWidth;
   CH_ = stage.clientHeight;
@@ -2619,6 +2732,8 @@ function resize() {
   bx.width = CW * devicePixelRatio;
   bx.height = CH_ * devicePixelRatio;
   Object.assign(bx.style, { width: CW + "px", height: CH_ + "px" });
+  makeInsets();
+  camRect = null;
 }
 addEventListener("resize", resize);
 resize();
@@ -2662,10 +2777,9 @@ function crowd() {
     }
   return out;
 }
-function drawBoxes(views) {
-  // YOLO-style boxes on the overhead camera (its inset, and the main view when riding it), like the dashboard: tools still on the mat
-  g2.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-  g2.clearRect(0, 0, CW, CH_);
+function drawBoxes(views, paint) {
+  // YOLO-style boxes on the overhead camera (its inset, and the main view when riding it), like the dashboard: tools still on the mat.
+  // The detector runs every frame (the arm goes by what it sees); the boxes are drawn again only when the picture under them was
   const DET = { clay: "clay_ball", hexkey: "hex_key", knife: "utility_knife", probe: "probe" },
     now = performance.now();
   if (now - pairT > 200) {
@@ -2740,15 +2854,21 @@ function drawBoxes(views) {
   });
   detN++;
   boxes.forEach((d) => d.conf >= 50 && (d.it.seenN = detN)); // the tool has a box under its own name: the arm knows where it is (one merged into another's box doesn't)
+  if (!paint) return;
+  g2.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  g2.clearRect(0, 0, CW, CH_);
   if (!views.length) return;
   const V = new THREE.Vector3();
-  const cr = $("cams").getBoundingClientRect(),
-    sr = g2.canvas.getBoundingClientRect();
+  if (!camRect) {
+    const c = $("cams").getBoundingClientRect(),
+      s = g2.canvas.getBoundingClientRect();
+    camRect = [c.right - s.left, c.top - s.top, -c.width, c.height];
+  }
   for (const [cm, x0, y0, w, h, big] of views) {
     g2.save();
     g2.beginPath();
     g2.rect(x0, y0, w, h);
-    if (big && camsOn) g2.rect(cr.right - sr.left, cr.top - sr.top, -cr.width, cr.height); // the main view's boxes stay off the camera insets (a hole, drawn the other way round)
+    if (big && camsOn) g2.rect(...camRect); // the main view's boxes stay off the camera insets (a hole, drawn the other way round)
     g2.clip("evenodd");
     const fs = big ? 13 : 9,
       lh = fs + 3,
@@ -2814,9 +2934,9 @@ function frame(now) {
   cams.gripper.matrix.copy(GM);
   cams.gripper.updateMatrixWorld(true);
   const [st, why] = safety();
-  $("safety").className = "card " + st;
-  $("st").textContent = st;
-  $("why").textContent = why;
+  setIf($("safety"), "className", "card " + st);
+  setIf($("st"), "textContent", st);
+  setIf($("why"), "textContent", why);
   const held_ = st === "STOP" && (seg || queue.length);
   if (held_ && !wasHeld) {
     wasHeld = $("armsub").textContent;
@@ -2825,13 +2945,14 @@ function frame(now) {
     $("armsub").textContent = wasHeld;
     wasHeld = "";
   }
-  $("tidy").disabled = $("scramble").disabled = busy();
+  setIf($("tidy"), "disabled", busy());
+  setIf($("scramble"), "disabled", busy());
   items.forEach((it) => {
     const ib = inBox(it);
     if (it.btn.classList.contains("inbox") !== ib) it.btn.classList.toggle("inbox", ib);
     const lost = !ib && it.state === "mat" && !found(it);
     if (it.btn.classList.contains("lost") !== lost) it.btn.classList.toggle("lost", lost);
-    it.btn.disabled = busy() || it.state !== "mat" || ib || lost;
+    setIf(it.btn, "disabled", busy() || it.state !== "mat" || ib || lost);
     const tr = it.state === "tray";
     if (it.btn.classList.contains("tray") !== tr) it.btn.classList.toggle("tray", tr);
     const far = !ib && !lost && it.plan === null && it.why !== "turn",
@@ -2846,53 +2967,68 @@ function frame(now) {
     marker.position.y = sel.y;
     marker.visible = sel.state === "mat" && (drag || zoneK > 0 || hover === sel);
   }
-  $("dance").disabled = busy();
+  setIf($("dance"), "disabled", busy());
   ctl.update();
   sc.updateMatrixWorld(true);
-  r.shadowMap.needsUpdate = true;
-  r.setScissorTest(false);
-  r.setViewport(0, 0, CW, CH_);
-  if (RIDE[view]) {
-    const c = cams[RIDE[view]];
-    rideCam.matrix.copy(c.matrix);
-    rideCam.fov = c.fov;
-    rideCam.aspect = CW / CH_;
-    rideCam.updateProjectionMatrix();
-    rideCam.updateMatrixWorld(true);
-    const b = bodies[RIDE[view]];
-    b.visible = false;
-    r.render(sc, rideCam);
-    b.visible = true;
-  } else r.render(sc, cam);
-  const bv = [];
-  if (camsOn) {
-    r.setScissorTest(true);
-    r.autoClear = true;
-    CAMS.forEach(([n], i) => {
-      const col = i % 2,
-        row = Math.floor(i / 2),
-        x = 10 + col * (camW + 6),
-        yTop = CH_ - 10 - (2 - row) * camH - (1 - row) * 6,
-        y = CH_ - yTop - camH;
-      r.setViewport(x, y, camW, camH);
-      r.setScissor(x, y, camW, camH);
-      const b = bodies[n];
+  // draw only what changed: nothing moved and the view is the same, so the canvas keeps its last picture.
+  // The shadows and the camera insets are redrawn when something moved (not when only the main view turns: the insets are kept and copied back)
+  const os = sceneSig(),
+    vs = viewSig(),
+    moved = os !== lastObj;
+  if (moved) {
+    lastObj = os;
+    r.shadowMap.needsUpdate = true;
+    insetDirty = thermDirty = true;
+  }
+  const insetNow = camsOn && insetDirty,
+    thermNow = camsOn && thermDirty,
+    draw = moved || vs !== lastView || insetNow || thermNow;
+  lastView = vs;
+  if (insetNow) {
+    insetDirty = false;
+    CAMS.forEach(([n]) => n !== "thermal" && toInset(n));
+  }
+  if (thermNow) {
+    thermDirty = false;
+    bodies.thermal.visible = bodies.side.visible = false;
+    renderThermal();
+    bodies.thermal.visible = bodies.side.visible = true;
+  }
+  if (draw) {
+    r.setScissorTest(false);
+    r.setViewport(0, 0, CW, CH_);
+    if (RIDE[view]) {
+      const c = cams[RIDE[view]];
+      rideCam.matrix.copy(c.matrix);
+      rideCam.fov = c.fov;
+      rideCam.aspect = CW / CH_;
+      rideCam.updateProjectionMatrix();
+      rideCam.updateMatrixWorld(true);
+      const b = bodies[RIDE[view]];
       b.visible = false;
-      if (n === "thermal") {
-        bodies.side.visible = false;
-        renderThermal();
+      r.render(sc, rideCam);
+      b.visible = true;
+    } else r.render(sc, cam);
+    if (camsOn) {
+      r.setScissorTest(true);
+      CAMS.forEach(([n], i) => {
+        const [x, y] = insetAt(i);
         r.setViewport(x, y, camW, camH);
         r.setScissor(x, y, camW, camH);
-        r.render(quadScene, quadCam);
-        bodies.side.visible = true;
-      } else r.render(sc, cams[n]);
-      b.visible = true;
-      if (n === "overhead") bv.push([cams.overhead, x, yTop, camW, camH]);
-    });
-    r.setScissorTest(false);
-  }
+        if (n === "thermal") r.render(quadScene, quadCam);
+        else {
+          blit.material.uniforms.tex.value = insetRT[n].texture;
+          r.render(blitScene, quadCam);
+        }
+      });
+      r.setScissorTest(false);
+    }
+    slowCheck(now);
+  } else slowT = 0;
+  const bv = [];
+  if (camsOn) bv.push([cams.overhead, ...insetBox(0), camW, camH]);
   if (view === "top" && mainBoxes) bv.push([rideCam, 0, 0, CW, CH_, true]);
-  drawBoxes(bv);
-  requestAnimationFrame(frame);
+  drawBoxes(bv, draw || insetNow);
+requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
