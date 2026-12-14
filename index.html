@@ -33,7 +33,7 @@ button.on{background:#3b2f14;border-color:var(--amber)}
 #boxes{position:absolute;left:0;top:0;pointer-events:none}
 #hint{position:absolute;right:12px;top:10px;font-size:12px;color:#5f6670;text-align:right}
 #camtoggle{position:absolute;left:10px;top:10px;font-size:12px;padding:5px 9px}
-#views{position:absolute;left:10px;top:44px;display:flex;gap:4px;flex-wrap:wrap}#views button{font-size:12px;padding:5px 9px}#views button.on{background:#3b2f14;border-color:var(--amber)}
+#views{position:absolute;left:10px;top:44px;display:flex;gap:4px;flex-wrap:wrap}#views button{font-size:12px;padding:5px 9px}#views button.on{background:#3b2f14;border-color:var(--amber)}#mainboxes{position:absolute;left:10px;top:78px;font-size:12px;padding:5px 9px}#mainboxes.on{background:#3b2f14;border-color:var(--amber)}
 .credit{font-size:11px;color:var(--mut);margin-top:auto}
 .credit a{color:var(--mut)}
 @media (max-width:820px){#app{grid-template-columns:1fr;grid-template-rows:55vh 1fr}#side{border-left:0;border-top:1px solid var(--line)}#cams{display:none}}
@@ -42,7 +42,7 @@ button.on{background:#3b2f14;border-color:var(--amber)}
 </head><body>
 <div id="app">
   <div id="stage"><canvas id="boxes"></canvas><div id="cams"></div>
-    <button id="camtoggle">Camera views: on</button><div id="views"></div>
+    <button id="camtoggle">Camera views: on</button><div id="views"></div><button id="mainboxes" style="display:none" class="on">Detection boxes: on</button>
     <div id="hint">drag a tool to move it · scroll or Q/E over it to turn it<br>drag elsewhere to orbit · scroll to zoom · right-drag to pan · Space = E-stop</div></div>
   <div id="side">
     <h1>Piezo Pizza <span>· workshop assistant arm</span></h1>
@@ -58,7 +58,6 @@ button.on{background:#3b2f14;border-color:var(--amber)}
     <label class="speed">⏱ Speed <input id="speed" type="range" min="0.25" max="2" step="0.25" value="1" list="speeds"><b id="speedv">1×</b></label>
     <datalist id="speeds"><option value="0.25"></option><option value="0.5"></option><option value="1"></option><option value="1.5"></option><option value="2"></option></datalist>
     <button id="mic">🎤 Voice: off</button>
-    <button id="fails" class="on">⚠️ Show failures now and then: on</button>
     <button id="slow">🐢 Slow mode (30% of set speed): off</button>
     <button id="sound">🔇 Sound: off</button>
     <button id="estop">EMERGENCY STOP</button>
@@ -320,7 +319,7 @@ const taker = makeHand(), intruder = makeHand();
 // ---------------- poses and the sequencer ----------------
 const PO = ROBOT.poses, OPEN = ROBOT.open_rad, smooth = (k) => k * k * (3 - 2 * k), clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 let q = PO.rest.slice(), qs = q.slice(), queue = [], seg = null, held = null, mode = "idle";
-const S = {estop: false, reach: false, handover: false, slow: false, speed: 1, fails: true};   // handover: the arm holds a tool out (a hand may come)
+const S = {estop: false, reach: false, handover: false, slow: false, speed: 1, fails: .1};   // fails: the chance a pick shows a failure (a missed close, or leaning out over a tool lying the wrong way)   // handover: the arm holds a tool out (a hand may come)
 const safety = () => S.estop ? ["STOP", "E-stop pressed"] : (S.reach && !S.handover && (seg || queue.length)) ? ["STOP", "hand in the work zone"] : S.slow ? ["SLOW", `30% of ${S.speed}× speed`] : ["RUN", S.reach ? "hand on the mat (arm idle)" : "all clear"];
 const move = (to, dur, opts = {}) => queue.push({kind: "move", to, dur, ...opts});
 const call = (fn) => queue.push({kind: "call", fn});
@@ -379,7 +378,7 @@ function jawLows(q) { const T = fk(q), lo = {};   // the lowest point of each fi
   parts.forEach((p, k) => { if (!/Jaw/.test(p.link)) return; FM.copy(T[p.link]).multiply(p.V).multiply(p.G.children[0].matrix); let m = Infinity; for (const v of PTS[k]) m = Math.min(m, FP.copy(v).applyMatrix4(FM).z); lo[p.link] = m; });
   return Object.values(lo); }
 const LEVEL = .01;   // leaning over, the two fingertips may differ by at most 1 cm in height
-const clearPath = (a, b) => [0, .25, .5, .75, 1].every(k => lowest(a.map((x, i) => x + (b[i] - x) * k)) >= FLOOR);
+const clearPath = (a, b, fl = FLOOR) => [0, .25, .5, .75, 1].every(k => lowest(a.map((x, i) => x + (b[i] - x) * k)) >= fl);
 const TILTS = [0, .3, .6, .85], ALIGN = Math.sin(15 * Math.PI / 180);   // a tilted grip: the jaws within 15° of square to the arm
 function plan(it) {   // above, down (open), up, for the tool where it lies now; null when out of reach
   if (it.plan !== undefined) return it.plan;
@@ -387,7 +386,8 @@ function plan(it) {   // above, down (open), up, for the tool where it lies now;
   const ws = wristYaw(PO.rest), jaws = [wrap(it.yaw + Math.PI / 2), wrap(it.yaw - Math.PI / 2)].sort((a, b) => Math.abs(wrap(a - ws)) - Math.abs(wrap(b - ws)));
   const G = grips(it).map(g => ({...g, x: it.x + Math.cos(it.yaw) * g.s, y: it.y + Math.sin(it.yaw) * g.s}));
   if (Math.min(...G.map(g => Math.hypot(g.x, g.y))) > REACH.max + .02) return null;   // clearly past the arm's reach: no need to solve
-  const hi = Math.max(.06, it.z + it.lb.h + .03);   // above the tool, also when it lies on another
+  const hi = Math.max(.06, it.z + it.lb.h + .03);
+  const fl = it.lb.h < .006 ? .001 : FLOOR;   // a flat tool under 6 mm tall (hex key, spanner): leaning over, the fingertip corners may skim 1 mm over the mat to pinch it   // above the tool, also when it lies on another
   const yaws = (g) => g.any ? [0, 1, 2, 3, 4, 5, 6, 7].map(k => wrap(ws + k * Math.PI / 4)) : g.along ? [wrap(it.yaw), wrap(it.yaw + Math.PI)].sort((a, b) => Math.abs(wrap(a - ws)) - Math.abs(wrap(b - ws))) : jaws;
   for (const tilt of TILTS) for (const g of G) for (const yaw of yaws(g)) {
     // tilted, the jaws must open sideways (at right angles to the line from the base) so both fingers are the same distance out; the tool then has to point at the arm
@@ -395,12 +395,12 @@ function plan(it) {   // above, down (open), up, for the tool where it lies now;
     if (!a.ok) { h = Math.max(.03, it.z + it.lb.h + .025); a = ik(tiltT(g.x, g.y, h, yaw, tilt), [...PO.rest.slice(0, 7), OPEN]); }   // stretched out, the arm can't hover 6 cm up: come in lower over a flat tool
     if (!a.ok) continue;
     let gz = g.gz, d = ik(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...a.q.slice(0, 7), OPEN]); if (!d.ok) continue;
-    const dip = FLOOR - Math.min(lowest(withJaw(d.q, OPEN)), lowest(withJaw(d.q, g.shut)));   // the fingers (open or shut) would go into the mat: grip higher up the tool
+    const dip = fl - Math.min(lowest(withJaw(d.q, OPEN)), lowest(withJaw(d.q, g.shut)));   // the fingers (open or shut) would go into the mat: grip higher up the tool
     if (dip > 0) { gz += dip + .001; d = ik(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...d.q.slice(0, 7), OPEN]); if (!d.ok) continue;
       if (Math.min(...jawLows(withJaw(d.q, g.shut))) > it.z + it.lb.h - .0015) continue; }   // raised, the fingertips must still reach 1.5 mm down the tool's side
     if (tilt) { const [j1, j2] = jawLows(withJaw(d.q, OPEN)); if (Math.abs(j1 - j2) > LEVEL) { lined = true; it.tryLean ??= {above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN)}; continue; } }   // leaning over with one finger far below the other: try another angle
     const u = ik(tiltT(g.x, g.y, h, yaw, tilt), [...d.q.slice(0, 7), OPEN]); if (!u.ok) continue;
-    if (!clearPath(withJaw(a.q, OPEN), withJaw(d.q, OPEN)) || !clearPath(withJaw(d.q, g.shut), withJaw(u.q, g.shut)) || lowest(withJaw(d.q, g.shut)) < FLOOR) continue;
+    if (!clearPath(withJaw(a.q, OPEN), withJaw(d.q, OPEN), fl) || !clearPath(withJaw(d.q, g.shut), withJaw(u.q, g.shut), fl) || lowest(withJaw(d.q, g.shut)) < fl) continue;
     if (!it.probe && it.verts.length && !contact(it, withJaw(d.q, g.shut))) continue;   // both finger pads must close on it (leaning over, the upper one can pass above a flat tool); not for a what-if turned pose, contact reads where it really lies
     return it.plan = {above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN), up: u.q, gz, shut: g.shut, tilt, s: g.s}; }
   if (lined) it.why = "turn";   // in reach, but only leaning over with the tool pointing at the arm
@@ -412,7 +412,7 @@ function pick(it, tries = 0) {
   if (tries > 1 || it.state !== "mat") { goHome(); call(() => ui({says: `“I couldn't get the ${short(it.P)}. Can you check where it is?”`})); return; }
   it.plan = undefined; const pl = plan(it);   // fresh, for exactly where it lies now: the kept plan allows 1 cm or 3° of drift, and a pencil gripped near its end misses by then
   if (!pl && tries) { goHome(); call(() => ui({says: `“I can't get the ${short(it.P)} now. Can you move it closer?”`})); return; }
-  if (!pl && it.why === "turn" && it.tryLean && S.fails && Math.random() < .5) { leanOut(it); return; }
+  if (!pl && it.why === "turn" && it.tryLean && Math.random() < S.fails) { leanOut(it); return; }
   if (!pl) { ui({heard: `“Robot, ${short(it.P)} please”`, says: it.why === "turn" ? `“To reach the ${short(it.P)} out there, turn it to point at me, or move it closer”` : `“The ${short(it.P)} is too far for me. Can you move it closer?”`}); flash(it); return; }
   mode = "pick"; ui({heard: `“Robot, ${short(it.P)} please”`, says: `“Getting the ${short(it.P)}”`, arm: "Picking up a tool", armsub: it.P.label});
   if (atHome()) move(PO.rest_up, 1.1);
@@ -449,7 +449,7 @@ function leanOut(it) {   // in reach, but lying across: lean out over it as if t
   move(above, 1.0); goHome(); call(() => { ui({says: `“Turn the ${short(it.P)} to point at me, then ask again”`}); flash(it); }); }
 function grab(it, pl, redo) {   // over the tool, down, close, lift: the tool stays put for the grip (the jaws don't fight it); others still get pushed
   const P = {...it.P, ...pl}; setKind(it, true); it.frozen = true;
-  const miss = S.fails && Math.random() < .15 && missPose(P);
+  const miss = Math.random() < S.fails && missPose(P);
   if (miss) { move(miss.above, 2.2, {grip: ["Open", "on the way"]}); move(miss.down, 1.3);
     call(() => ui({grip: "Closing", gripsub: "normal torque"})); move(withJaw(miss.down, 2.1), .8);
     call(() => ui({grip: "Missed", gripsub: "closed all the way: nothing between the jaws", says: "“Missed it. One more try”"}));
@@ -714,7 +714,7 @@ function micStart() { rec = new SR(); rec.lang = "en-US"; rec.continuous = true;
   rec.start(); }
 const micBtn = () => { $("mic").classList.toggle("on", micOn); $("mic").textContent = SR ? `🎤 Voice: ${micOn ? "on, listening" : "off"}` : "🎤 Voice: not in this browser (try Chrome, Edge or Safari)"; };
 $("mic").onclick = () => { if (!SR) return; micOn = !micOn; micBtn(); if (micOn) micStart(); else rec?.stop(); }; micBtn();
-$("fails").onclick = () => { S.fails = !S.fails; $("fails").classList.toggle("on", S.fails); $("fails").textContent = `⚠️ Show failures now and then: ${S.fails ? "on" : "off"}`; };
+
 $("slow").onclick = () => { S.slow = !S.slow; $("slow").classList.toggle("on", S.slow); $("slow").textContent = `🐢 Slow mode (30% of set speed): ${S.slow ? "on" : "off"}`; };
 addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); toggleStop(); } });
 let showCams = true; $("camtoggle").onclick = () => { showCams = !showCams; $("camtoggle").textContent = `Camera views: ${showCams ? "on" : "off"}`; $("cams").style.display = showCams ? "" : "none"; };
@@ -726,7 +726,8 @@ CAMS.forEach(([n, t]) => { $("cams").insertAdjacentHTML("beforeend", `<div class
 const VIEWS = [["free", "Free 360°"], ["top", "Overhead cam"], ["side", "Side cam"], ["grip", "Gripper cam"]], RIDE = {top: "overhead", side: "side", grip: "gripper"};
 let view = "free"; const rideCam = new THREE.PerspectiveCamera(50, 1, .005, 6); rideCam.matrixAutoUpdate = false;
 const viewCam = () => RIDE[view] ? rideCam : cam;
-function setView(v) { view = v; ctl.enabled = !RIDE[v]; [...$("views").children].forEach(b => b.classList.toggle("on", b.dataset.v === v)); document.querySelectorAll(".cam[data-v]").forEach(c => c.classList.toggle("on", c.dataset.v === v));
+let mainBoxes = true; $("mainboxes").onclick = () => { mainBoxes = !mainBoxes; $("mainboxes").classList.toggle("on", mainBoxes); $("mainboxes").textContent = `Detection boxes: ${mainBoxes ? "on" : "off"}`; };
+function setView(v) { view = v; ctl.enabled = !RIDE[v]; $("mainboxes").style.display = v === "top" ? "" : "none"; [...$("views").children].forEach(b => b.classList.toggle("on", b.dataset.v === v)); document.querySelectorAll(".cam[data-v]").forEach(c => c.classList.toggle("on", c.dataset.v === v));
   if (v === "front" || v === "free") { const p0 = cam.position.clone(), t0 = ctl.target.clone(), P1 = v === "front" ? [.74, .26, .36] : [.62, -1.22, .78], T1 = v === "front" ? [.12, 0, .1] : [.14, -.03, .19];
     tween(.9, k => { const e = smooth(k); cam.position.lerpVectors(p0, new THREE.Vector3(...P1), e); ctl.target.lerpVectors(t0, new THREE.Vector3(...T1), e); }); } }
 VIEWS.filter(([v]) => !RIDE[v]).forEach(([v, t]) => { const b = document.createElement("button"); b.textContent = t; b.dataset.v = v; b.onclick = () => setView(v); $("views").appendChild(b); }); setView("free");   // the cameras are picked by clicking their insets
@@ -738,16 +739,47 @@ function resize() { CW = stage.clientWidth; CH_ = stage.clientHeight; r.setSize(
   CAMS.forEach(([n]) => Object.assign($("c_" + n).style, {width: camW + "px", height: camH + "px"}));
   bx.width = CW * devicePixelRatio; bx.height = CH_ * devicePixelRatio; Object.assign(bx.style, {width: CW + "px", height: CH_ + "px"}); }
 addEventListener("resize", resize); resize();
-function drawBoxes(x0, y0, w, h) {   // YOLO-style boxes on the overhead view, like the dashboard: tools still on the mat
-  g2.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0); g2.clearRect(0, 0, CW, CH_); if (!showCams) return;
-  const DET = {clay: "clay_ball", hexkey: "hex_key", knife: "utility_knife", probe: "probe"};
-  const seen = items.filter(it => it.state === "mat" && it.spawn > .9).map(it => ({o: it.o, name: DET[it.P.name] || it.P.name, col: COL[it.P.name]}));
-  seen.forEach((it, n) => { it.o.updateMatrixWorld(true); const bb = new THREE.Box3().setFromObject(it.o);
-    let a = 1e9, b = 1e9, c = -1e9, d = -1e9;
-    for (let k = 0; k < 8; k++) { const v = new THREE.Vector3(k & 1 ? bb.max.x : bb.min.x, k & 2 ? bb.max.y : bb.min.y, k & 4 ? bb.max.z : bb.min.z).project(cams.overhead);
-      const x = x0 + (v.x + 1) / 2 * w, y = y0 + (1 - v.y) / 2 * h; a = Math.min(a, x); c = Math.max(c, x); b = Math.min(b, y); d = Math.max(d, y); }
-    a -= 2; b -= 2; c += 2; d += 2; g2.strokeStyle = g2.fillStyle = it.col; g2.lineWidth = 1.5; g2.strokeRect(a, b, c - a, d - b);
-    g2.font = "600 9px system-ui"; const t = `${it.name} ${[93, 95, 91, 88, 90, 86, 89][n % 7]}%`; g2.fillRect(a - .75, b - 11, g2.measureText(t).width + 6, 11); g2.fillStyle = "#fff"; g2.fillText(t, a + 2, b - 2.5); }); }
+const PAIRS = new Map(); let pairT = 0;   // tools touching or stacked, as the detector sees them: re-checked 5 times a second
+function crowd() { const on = items.filter(it => it.state === "mat" && it.spawn > .9), W = new Map(), out = new Map();
+  on.forEach(it => { const M = toolM(it), st = Math.max(1, Math.floor(it.verts.length / 40)), P = []; for (let k = 0; k < it.verts.length; k += st) P.push(it.verts[k].clone().applyMatrix4(M)); W.set(it, P); it.hid = 0; });
+  for (let i = 0; i < on.length; i++) for (let j = i + 1; j < on.length; j++) { const A = on[i], B = on[j], PA = W.get(A), PB = W.get(B); let gap = 1, over = 0;
+    for (const p of PA) for (const q of PB) { const dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z; gap = Math.min(gap, Math.sqrt(dx * dx + dy * dy + dz * dz)); }
+    if (gap > .012) continue;
+    const [lo, hi] = A.z + A.lb.h / 2 < B.z + B.lb.h / 2 ? [A, B] : [B, A], PL = W.get(lo), PH = W.get(hi);   // the lower one is partly hidden under the upper one
+    for (const p of PL) if (PH.some(q => Math.hypot(p.x - q.x, p.y - q.y) < .006 && q.z > p.z + .002)) over++;
+    lo.hid = Math.max(lo.hid, over / PL.length); const stacked = over > 0;
+    out.set(A.P.name + "|" + B.P.name, {A, B, stacked}); }
+  return out; }
+function drawBoxes(views) {   // YOLO-style boxes on the overhead camera (its inset, and the main view when riding it), like the dashboard: tools still on the mat
+  g2.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0); g2.clearRect(0, 0, CW, CH_); if (!views.length) return;
+  const DET = {clay: "clay_ball", hexkey: "hex_key", knife: "utility_knife", probe: "probe"}, now = performance.now();
+  if (now - pairT > 200) { pairT = now; const cl = crowd();
+    // each touching pair now and then reads as one blob: one box round both, under one name, less sure. Re-decided every 1-2.5 s, more often for a stack
+    for (const [k, c] of cl) { const old = PAIRS.get(k); c.merge = old && now < old.until ? old.merge : Math.random() < (c.stacked ? .45 : .3); c.until = old && now < old.until ? old.until : now + 1000 + Math.random() * 1500; }
+    PAIRS.clear(); cl.forEach((c, k) => PAIRS.set(k, c)); }
+  const tcp = new THREE.Vector3().setFromMatrixPosition(fkTcp(qs));
+  // the confidence a detector gives: steady per tool, flickering a point or two frame to frame, lower while the tool moves, the gripper hangs over it or another tool lies on it; under 50% the box drops out
+  const seen = items.filter(it => it.state === "mat" && it.spawn > .9).map(it => { const v = it.body.velocity.length(), near = Math.hypot(tcp.x - it.x, tcp.y - it.y);
+    const base = 87 + [...it.P.name].reduce((h, c) => h + c.charCodeAt(0), 0) % 8, cover = tcp.z < .2 ? clamp(1 - near / .07, 0, 1) * (1 - tcp.z / .2) * 55 : 0;
+    it.cn = clamp((it.cn || 0) * .98 + (Math.random() - .5) * .7, -2.5, 2.5); const want = base + it.cn - (it === drag?.it || v > .02 ? 14 : 0) - cover - (it.hid || 0) * 130;
+    it.conf = it.conf == null ? want : it.conf + (want - it.conf) * .12; it.o.updateMatrixWorld(true);
+    return {it, name: DET[it.P.name] || it.P.name, col: COL[it.P.name], conf: Math.min(99, Math.round(it.conf)), bb: new THREE.Box3().setFromObject(it.o)}; });
+  const by = new Map(seen.map(d => [d.it, d])), boxes = [];
+  PAIRS.forEach(c => { const A = by.get(c.A), B = by.get(c.B); if (!c.merge || !A || !B || A.gone || B.gone) return; A.gone = B.gone = true;
+    const top = A.conf >= B.conf ? A : B; boxes.push({...top, conf: Math.round(Math.min(A.conf, B.conf) * .82), bb: A.bb.clone().union(B.bb)}); });
+  seen.forEach(d => { if (!d.gone) boxes.push(d); });
+  const V = new THREE.Vector3();
+  const cr = $("cams").getBoundingClientRect(), sr = g2.canvas.getBoundingClientRect();
+  for (const [cm, x0, y0, w, h, big] of views) { g2.save(); g2.beginPath(); g2.rect(x0, y0, w, h);
+    if (big && showCams && cr.width) g2.rect(cr.right - sr.left, cr.top - sr.top, -cr.width, cr.height);   // the main view's boxes stay off the camera insets (a hole, drawn the other way round)
+    g2.clip("evenodd");
+    const fs = big ? 13 : 9, lh = fs + 3, pad = big ? 4 : 2;
+    boxes.filter(d => d.conf >= 50).forEach(({bb, col, name, conf}) => { let a = 1e9, b = 1e9, c = -1e9, d = -1e9;
+      for (let k = 0; k < 8; k++) { V.set(k & 1 ? bb.max.x : bb.min.x, k & 2 ? bb.max.y : bb.min.y, k & 4 ? bb.max.z : bb.min.z).project(cm);
+        const x = x0 + (V.x + 1) / 2 * w, y = y0 + (1 - V.y) / 2 * h; a = Math.min(a, x); c = Math.max(c, x); b = Math.min(b, y); d = Math.max(d, y); }
+      a -= pad; b -= pad; c += pad; d += pad; g2.strokeStyle = g2.fillStyle = col; g2.lineWidth = big ? 2 : 1.5; g2.strokeRect(a, b, c - a, d - b);
+      g2.font = `600 ${fs}px system-ui`; const t = `${name} ${conf}%`; g2.fillRect(a - .75, b - lh, g2.measureText(t).width + 6, lh); g2.fillStyle = "#fff"; g2.fillText(t, a + 2, b - lh * .25); });
+    g2.restore(); } }
 let last = performance.now(), wasHeld = "";
 function frame(now) {
   const dt = Math.min(.05, (now - last) / 1000); last = now;
@@ -768,14 +800,15 @@ function frame(now) {
   r.shadowMap.needsUpdate = true; r.setScissorTest(false); r.setViewport(0, 0, CW, CH_);
   if (RIDE[view]) { const c = cams[RIDE[view]]; rideCam.matrix.copy(c.matrix); rideCam.fov = c.fov; rideCam.aspect = CW / CH_; rideCam.updateProjectionMatrix(); rideCam.updateMatrixWorld(true);
     const b = bodies[RIDE[view]]; b.visible = false; r.render(sc, rideCam); b.visible = true; } else r.render(sc, cam);
-  if (showCams && CW > 820 - 340) { r.setScissorTest(true); r.autoClear = true;
+  const bv = []; if (showCams && CW > 820 - 340) { r.setScissorTest(true); r.autoClear = true;
     CAMS.forEach(([n], i) => { const col = i % 2, row = Math.floor(i / 2), x = 10 + col * (camW + 6), yTop = CH_ - 10 - (2 - row) * camH - (1 - row) * 6, y = CH_ - yTop - camH;
       r.setViewport(x, y, camW, camH); r.setScissor(x, y, camW, camH); const b = bodies[n]; b.visible = false;
       if (n === "thermal") { bodies.side.visible = false; renderThermal(); r.setViewport(x, y, camW, camH); r.setScissor(x, y, camW, camH); r.render(quadScene, quadCam); bodies.side.visible = true; }
       else r.render(sc, cams[n]);
-      b.visible = true; if (n === "overhead") drawBoxes(x, yTop, camW, camH); });
-    r.setScissorTest(false); } else drawBoxes(0, 0, 0, 0);
+      b.visible = true; if (n === "overhead") bv.push([cams.overhead, x, yTop, camW, camH]); });
+    r.setScissorTest(false); }
+  if (view === "top" && mainBoxes) bv.push([rideCam, 0, 0, CW, CH_, true]); drawBoxes(bv);
   requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
-window.__dbg = {get PTS() { return PTS; }, heardVoice, contact, grips, clearPath, OPEN, withJaw, jawLows, tiltT, inBox, BOX, tidy, lowest, qs: () => qs, world, putBack, armBodies, parts, place, plan, fk, q: () => q, PO, items, S, ik, gripT, fkTcp, wristYaw, wrap, ROBOT};
+window.__dbg = {PAIRS, get PTS() { return PTS; }, heardVoice, contact, grips, clearPath, OPEN, withJaw, jawLows, tiltT, inBox, BOX, tidy, lowest, qs: () => qs, world, putBack, armBodies, parts, place, plan, fk, q: () => q, PO, items, S, ik, gripT, fkTcp, wristYaw, wrap, ROBOT};
 </script></body></html>
