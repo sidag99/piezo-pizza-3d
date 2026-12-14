@@ -230,9 +230,22 @@ const SEEDS = (() => {
   for (let k = 0; k < 8; k++) out.push(LIM.slice(0, 7).map(([lo, hi]) => (lo + (hi - lo) * rand()) * 0.6));
   return out;
 })();
-function ik(T, seed) {
+// a grip plan can take hundreds of solves (most of a second on a slow computer): the planner is a generator that yields after each solve,
+// so the checks nobody waits for run a few ms per frame (see stepJob) and the picture keeps moving; run() does one in a go
+const run = (g) => {
+  for (;;) {
+    const r = g.next();
+    if (r.done) return r.value;
+  }
+};
+const ik = (T, seed) => run(ikG(T, seed));
+function* ikG(T, seed) {
   // like the arm's solver: caller's seed, home, ready-down, fixed restarts; prefer a comfortable margin from limits, then closeness to the seed
-  const res = [seed.slice(0, 7), [0, 0, 0, 0, 0, 0, 0], READY_DOWN, ...SEEDS].map((s) => ikFrom(T, [...s, seed[7]]));
+  const res = [];
+  for (const s of [seed.slice(0, 7), [0, 0, 0, 0, 0, 0, 0], READY_DOWN, ...SEEDS]) {
+    res.push(ikFrom(T, [...s, seed[7]]));
+    yield;
+  }
   const margin = (a) => Math.min(...a.slice(0, 7).map((v, i) => Math.min(v - LIM[i][0], LIM[i][1] - v))),
     dist = (a) => Math.hypot(...a.slice(0, 7).map((v, i) => v - seed[i]));
   const ok = res.filter((r) => r.ok).sort((a, b) => Math.min(margin(b.q), 0.2618) - Math.min(margin(a.q), 0.2618) || dist(a.q) - dist(b.q));
@@ -488,7 +501,7 @@ const inBox = (it) => {
   world.addBody(B);
 }
 // the hand-over tray: an open tray beside the mat (fully off it, past its near edge), where the hand comes in. On its way out the hand slides the tool into it;
-// tools stay there (asleep, out of the physics) until Tidy or Scramble puts them back on the mat.
+// tools stay there (asleep, out of the physics) until someone drags one back onto the mat, or Scramble puts them all back (Tidy leaves them: the arm can't reach the tray).
 const TR = { x: 0.2, y: -0.445, L: 0.3, W: 0.12, H: 0.028, t: 0.004 },
   inTray = [];
 {
@@ -1030,7 +1043,7 @@ let q = PO.rest.slice(),
   seg = null,
   held = null,
   mode = "idle";
-const S = { estop: false, reach: false, handover: false, speed: 1, fails: 0.1 }; // fails: the chance a pick shows a failure (a missed close, or leaning out over a tool lying the wrong way)   // handover: the arm holds a tool out (a hand may come)
+const S = { home: false, estop: false, reach: false, handover: false, speed: 1, fails: 0.1 }; // fails: the chance a pick shows a failure (a missed close, or leaning out over a tool lying the wrong way)   // handover: the arm holds a tool out (a hand may come)
 const safety = () =>
   S.estop
     ? ["STOP", "E-stop pressed"]
@@ -1247,15 +1260,18 @@ const TILTS = [0, 0.3, 0.6, 0.85],
 function plan(it) {
   // above, down (open), up, for the tool where it lies now; null when out of reach
   if (it.plan !== undefined) return it.plan;
-  it.pp = [it.x, it.y, it.yaw, it.z];
-  it.plan = null;
-  it.why = "far";
-  it.tryLean = null;
+  jobs = jobs.filter((j) => j.it !== it); // wanted now: done here, in one go
+  return run(planG(it));
+}
+function* planG(it) {
+  // the answer is kept aside and put on the tool only when done, so a half-done check is never read as "out of reach"
+  const o = { pp: [it.x, it.y, it.yaw, it.z], plan: null, why: "far", tryLean: null },
+    done = () => (Object.assign(it, o), o.plan);
   let lined = false;
   const ws = wristYaw(PO.rest),
     jaws = [wrap(it.yaw + Math.PI / 2), wrap(it.yaw - Math.PI / 2)].sort((a, b) => Math.abs(wrap(a - ws)) - Math.abs(wrap(b - ws)));
   const G = grips(it).map((g) => ({ ...g, x: it.x + Math.cos(it.yaw) * g.s, y: it.y + Math.sin(it.yaw) * g.s }));
-  if (Math.min(...G.map((g) => Math.hypot(g.x, g.y))) > REACH.max + 0.02) return null; // clearly past the arm's reach: no need to solve
+  if (Math.min(...G.map((g) => Math.hypot(g.x, g.y))) > REACH.max + 0.02) return done(); // clearly past the arm's reach: no need to solve
   const hi = Math.max(0.06, it.z + it.lb.h + 0.03);
   const fl = it.lb.h < 0.006 ? 0.001 : FLOOR; // a flat tool under 6 mm tall (hex key, spanner): leaning over, the fingertip corners may skim 1 mm over the mat to pinch it   // above the tool, also when it lies on another
   const yaws = (g) =>
@@ -1269,19 +1285,19 @@ function plan(it) {
       for (const yaw of yaws(g)) {
         // tilted, the jaws must open sideways (at right angles to the line from the base) so both fingers are the same distance out; the tool then has to point at the arm
         let h = hi,
-          a = ik(tiltT(g.x, g.y, h, yaw, tilt), [...PO.rest.slice(0, 7), OPEN]);
+          a = yield* ikG(tiltT(g.x, g.y, h, yaw, tilt), [...PO.rest.slice(0, 7), OPEN]);
         if (!a.ok) {
           h = Math.max(0.03, it.z + it.lb.h + 0.025);
-          a = ik(tiltT(g.x, g.y, h, yaw, tilt), [...PO.rest.slice(0, 7), OPEN]);
+          a = yield* ikG(tiltT(g.x, g.y, h, yaw, tilt), [...PO.rest.slice(0, 7), OPEN]);
         } // stretched out, the arm can't hover 6 cm up: come in lower over a flat tool
         if (!a.ok) continue;
         let gz = g.gz,
-          d = ik(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...a.q.slice(0, 7), OPEN]);
+          d = yield* ikG(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...a.q.slice(0, 7), OPEN]);
         if (!d.ok) continue;
         const dip = fl - Math.min(lowest(withJaw(d.q, OPEN)), lowest(withJaw(d.q, g.shut))); // the fingers (open or shut) would go into the mat: grip higher up the tool
         if (dip > 0) {
           gz += dip + 0.001;
-          d = ik(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...d.q.slice(0, 7), OPEN]);
+          d = yield* ikG(tiltT(g.x, g.y, it.z + gz, yaw, tilt), [...d.q.slice(0, 7), OPEN]);
           if (!d.ok) continue;
           if (Math.min(...jawLows(withJaw(d.q, g.shut))) > it.z + it.lb.h - 0.0015) continue;
         } // raised, the fingertips must still reach 1.5 mm down the tool's side
@@ -1289,11 +1305,11 @@ function plan(it) {
           const [j1, j2] = jawLows(withJaw(d.q, OPEN));
           if (Math.abs(j1 - j2) > LEVEL) {
             lined = true;
-            it.tryLean ??= { above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN) };
+            o.tryLean ??= { above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN) };
             continue;
           }
         } // leaning over with one finger far below the other: try another angle
-        const u = ik(tiltT(g.x, g.y, h, yaw, tilt), [...d.q.slice(0, 7), OPEN]);
+        const u = yield* ikG(tiltT(g.x, g.y, h, yaw, tilt), [...d.q.slice(0, 7), OPEN]);
         if (!u.ok) continue;
         if (
           !clearPath(withJaw(a.q, OPEN), withJaw(d.q, OPEN), fl) ||
@@ -1302,20 +1318,43 @@ function plan(it) {
         )
           continue;
         if (!it.probe && it.verts.length && !contact(it, withJaw(d.q, g.shut))) continue; // both finger pads must close on it (leaning over, the upper one can pass above a flat tool); not for a what-if turned pose, contact reads where it really lies
-        return (it.plan = { above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN), up: u.q, gz, shut: g.shut, tilt, s: g.s });
+        o.plan = { above: withJaw(a.q, OPEN), down: withJaw(d.q, OPEN), up: u.q, gz, shut: g.shut, tilt, s: g.s };
+        return done();
       }
   if (lined)
-    it.why = "turn"; // in reach, but only leaning over with the tool pointing at the arm
+    o.why = "turn"; // in reach, but only leaning over with the tool pointing at the arm
   else if (!it.probe && it.boxes.length) {
     const r = Math.atan2(it.y, it.x); // out of reach as it lies: would it work turned to point at the arm (its near end then comes within reach)?
-    if ([r, r + Math.PI].some((yaw) => plan({ ...it, yaw, plan: undefined, probe: true }))) it.why = "turn";
+    for (const yaw of [r, r + Math.PI])
+      if (yield* planG({ ...it, yaw, plan: undefined, probe: true })) {
+        o.why = "turn";
+        break;
+      }
   }
-  return null;
+  return done();
+}
+// checks under way a little each frame, the first first: { it (the tool, if for one), g, then }
+let jobs = [];
+function stepJob(ms) {
+  const t0 = performance.now();
+  while (jobs.length && performance.now() - t0 < ms) {
+    const j = jobs[0],
+      r = j.g.next();
+    if (!r.done) continue;
+    jobs.shift();
+    if (j.it && j.it === drag?.it) j.it.plan = undefined; // picked up again meanwhile: that answer is old, and not kept
+    else j.then?.(r.value);
+  }
 }
 let detN = 0;
 const found = (it) => detN - (it.seenN ?? -1e9) < 24; // boxed under its own name in the last 24 camera frames (~0.4 s)
 const short = (P) => P.label.replace(/ \(.*/, "").toLowerCase();
 function pick(it, tries = 0) {
+  if (tries && S.home) {
+    mode = "home";
+    goHome();
+    return;
+  } // "Go home" pressed: no second try
   if (tries > 1 || it.state !== "mat") {
     goHome();
     call(() => ui({ says: `“I couldn't get the ${short(it.P)}. Can you check where it is?”` }));
@@ -1516,8 +1555,7 @@ const SLOTS = [
   [0.03, 0],
 ]; // (along, across): across -.019 is the side nearest the mat   // in the box (along, across), nearest the arm first
 function tidy() {
-  emptyTray();
-  mode = "tidy";
+  mode = "tidy"; // what is in the hand-over tray stays there: it was handed back, and the arm can't reach the tray
   items.forEach((i) => {
     i.skip = false;
     i.misses = 0;
@@ -1527,8 +1565,25 @@ function tidy() {
   tidyNext();
 }
 function tidyNext() {
+  if (S.home) {
+    goHome();
+    return;
+  } // "Go home" pressed: the tool in hand is in the box, so stop here
+  jobs.unshift({ g: tidyG(), then: tidyGo }); // which tool next: worked out over the next frames, the arm waiting (still busy tidying)
+}
+function* tidyG() {
   const todo = items.filter((i) => i.state === "mat" && !inBox(i) && !i.skip),
-    next = todo.filter((i) => plan(i)).sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y))[0];
+    ok = [];
+  for (const i of todo) if (i.plan !== undefined ? i.plan : yield* planG(i)) ok.push(i);
+  const next = ok.sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y))[0];
+  if (next) {
+    next.plan = undefined;
+    yield* planG(next); // fresh, for exactly where it lies now
+  }
+  return [todo, next];
+}
+function tidyGo([todo, next]) {
+  if (mode !== "tidy") return;
   if (!next) {
     const left = todo.map((i) => short(i.P)),
       list = left.length > 1 ? left.slice(0, -1).join(", ") + " and " + left.at(-1) : left[0];
@@ -1537,12 +1592,11 @@ function tidyNext() {
     return;
   }
   call(() => ui({ armsub: next.P.label, says: `“The ${short(next.P)}”` }));
-  next.plan = undefined;
-  if (!plan(next)) {
+  if (!next.plan) {
     call(tidyNext);
     return;
   }
-  const P = grab(next, plan(next), () => {
+  const P = grab(next, next.plan, () => {
     next.misses = (next.misses || 0) + 1;
     if (next.misses > 1) next.skip = true;
     tidyNext();
@@ -2022,6 +2076,18 @@ function putBack(it) {
   it.spawn = 0;
   tween(0.5, (k) => (it.spawn = k));
 }
+// picked up out of the hand-over tray by the pointer: back in the physics, lying flat as it lay in the tray, on the nearest bit of mat under the pointer (the tray is just off the mat's near edge), from where it is dragged as any tool
+function fromTray(it, at) {
+  inTray.splice(inTray.indexOf(it), 1);
+  const e = it.o.matrix.elements,
+    yaw = Math.atan2(e[1], e[0]),
+    [x, y] = keepOnMat(at.x, at.y);
+  it.state = "mat";
+  it.frozen = false;
+  setKind(it, false);
+  if (!world.bodies.includes(it.body)) world.addBody(it.body);
+  place(it, x, y, yaw, restZ({ ...it, x, y, yaw }, others(it)) + 0.002);
+}
 // someone reaches onto the mat: the supervisor sends STOP while the arm moves (any move but the hand-over); it resumes when the hand is gone
 // each time a new spot in the arm's workspace (its reach zone), from a new side, at a new height, hovering over the tools
 const reachAt = new THREE.Vector3(),
@@ -2124,7 +2190,8 @@ const ray = new THREE.Raycaster(),
   ndc = new THREE.Vector2(),
   hitP = new THREE.Vector3(),
   table0 = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-let drag = null,
+let press = null, // a tool in the hand-over tray pressed on: { it, at } until the pointer moves (then it is dragged out) or lets go
+  drag = null,
   sel = null,
   hover = null,
   zoneK = 0;
@@ -2142,7 +2209,7 @@ const canMove = () => !busy() || safety()[0] === "STOP"; // tools can be moved b
 function toolAt(e) {
   aim(e);
   if (!canMove()) return null;
-  const pool = items.filter((i) => i.state === "mat" && i.spawn >= 1 && !i.frozen);
+  const pool = items.filter((i) => (i.state === "mat" || i.state === "tray") && i.spawn >= 1 && !i.frozen); // in the tray too: picked up from there, it goes back onto the mat
   const h = ray.intersectObjects(
     pool.map((i) => i.o),
     true,
@@ -2172,19 +2239,27 @@ function keepOnMat(x, y) {
   return [w.x, w.y];
 }
 function judge(it, final) {
-  // live while dragging: the zone; on letting go: a real IK solve for the grip
-  const ok = final ? !!plan(it) : inZone(it.x, it.y);
+  // live while dragging: the zone; on letting go: a real IK solve for the grip, worked out over the next frames
+  if (final) {
+    it.plan = undefined;
+    jobs = jobs.filter((j) => j.it !== it);
+    jobs.unshift({ it, g: planG(it), then: (pl) => said(it, !!pl) });
+    return;
+  }
+  const ok = inZone(it.x, it.y);
   marker.material.color.set(ok ? "#1f9d55" : "#d92d3a");
-  if (final)
-    ui({
-      says: ok
-        ? `“I can reach the ${short(it.P)} there”`
-        : it.why === "turn"
-          ? `“Out there, turn the ${short(it.P)} to point at me”`
-          : `“That's too far for me. Move the ${short(it.P)} closer?”`,
-    });
-  else ui({ says: ok ? "“In reach”" : "“Too far for me”" });
+  ui({ says: ok ? "“In reach”" : "“Too far for me”" });
   return ok;
+}
+function said(it, ok) {
+  if (sel === it) marker.material.color.set(ok ? "#1f9d55" : "#d92d3a");
+  ui({
+    says: ok
+      ? `“I can reach the ${short(it.P)} there”`
+      : it.why === "turn"
+        ? `“Out there, turn the ${short(it.P)} to point at me”`
+        : `“That's too far for me. Move the ${short(it.P)} closer?”`,
+  });
 }
 function flash(it) {
   sel = it;
@@ -2220,18 +2295,35 @@ stage.addEventListener(
     e.stopPropagation();
     ctl.enabled = false;
     ray.ray.intersectPlane(table0, hitP);
-    drag = { it, dx: it.x - hitP.x, dy: it.y - hitP.y, x: it.x, y: it.y, yaw: it.yaw };
-    lift(it);
-    setKind(it, true);
-    sel = it;
     r.domElement.setPointerCapture(e.pointerId);
     r.domElement.style.cursor = "grabbing";
-    marker.visible = true;
-    judge(it, false);
+    if (it.state === "tray") {
+      press = { it, at: [e.clientX, e.clientY] }; // a click leaves it in the tray: it comes out onto the mat once dragged
+      return;
+    }
+    grabTool(it);
   },
   true,
 );
+function grabTool(it) {
+  drag = { it, dx: it.x - hitP.x, dy: it.y - hitP.y, x: it.x, y: it.y, yaw: it.yaw };
+  lift(it);
+  setKind(it, true);
+  sel = it;
+  marker.visible = true;
+  judge(it, false);
+}
 stage.addEventListener("pointermove", (e) => {
+  if (press) {
+    aim(e);
+    if (Math.hypot(e.clientX - press.at[0], e.clientY - press.at[1]) < 6 || !ray.ray.intersectPlane(table0, hitP)) return;
+    const it = press.it;
+    press = null;
+    if (it.state !== "tray") return;
+    fromTray(it, hitP); // out of the tray, under the pointer
+    grabTool(it);
+    return;
+  }
   if (drag) {
     aim(e);
     if (!ray.ray.intersectPlane(table0, hitP)) return;
@@ -2247,6 +2339,12 @@ stage.addEventListener("pointermove", (e) => {
   r.domElement.style.cursor = hover ? "grab" : "";
 });
 addEventListener("pointerup", () => {
+  if (press) {
+    press = null;
+    ctl.enabled = !RIDE[view];
+    r.domElement.style.cursor = "grab";
+    return;
+  } // only clicked: it stays in the tray
   if (!drag) return;
   const it = drag.it;
   Object.assign(it, { x: drag.x, y: drag.y, yaw: drag.yaw, z: drag.z - 0.004, plan: undefined });
@@ -2362,7 +2460,6 @@ function physics(dt) {
   world.step(1 / 240, dt, 12);
   items.forEach(floorGuard);
   items.forEach(restCheck);
-  let replans = 1;
   items.forEach((it) => {
     if (it.state !== "mat") return;
     const M = toolM(it),
@@ -2401,10 +2498,7 @@ function physics(dt) {
       (Math.hypot(it.x - pp[0], it.y - pp[1]) > SEE || Math.abs(wrap(it.yaw - pp[2])) > 0.05 || Math.abs(it.z - pp[3]) > 0.005)
     )
       it.plan = undefined;
-    if (it.plan === undefined && replans > 0 && (it.body.sleepState === CANNON.Body.SLEEPING || it.body.velocity.length() < 0.005)) {
-      replans--;
-      plan(it);
-    }
+    if (it.plan === undefined && !jobs.length && (it.body.sleepState === CANNON.Body.SLEEPING || it.body.velocity.length() < 0.005)) jobs.push({ it, g: planG(it) });
   });
 }
 items.forEach(plan); // which tools the arm can reach where they lie now
@@ -2419,6 +2513,22 @@ items.forEach((it) => {
   };
   $("tools").appendChild(b);
 });
+// "Go home": the arm finishes what it is doing (the hand-over, the tool on its way to the box, the dance move under way), then goes home
+$("home").onclick = () => {
+  if (!busy() || S.home) return;
+  S.home = true;
+  ui({ says: "“I'll go home after this”" });
+  if (mode !== "dance") return; // a pick ends at home anyway; tidying stops once the tool in hand is in the box
+  queue.length = 0;
+  if (seg?.kind === "path") {
+    let t = seg.t,
+      i = 0;
+    while (i < seg.durs.length && t > seg.durs[i]) t -= seg.durs[i++];
+    seg.pts = seg.pts.slice(0, i + 2);
+    seg.durs = seg.durs.slice(0, i + 1);
+  } // to the end of the wave under way, then home
+  goHome();
+};
 $("dance").onclick = () => {
   if (!busy()) dance();
 };
@@ -2629,50 +2739,6 @@ let CW = 0,
   camsOn = true;
 const bx = $("boxes"),
   g2 = bx.getContext("2d");
-// the camera insets: each drawn into its own small picture when due, and copied onto the canvas every frame.
-// The picture keeps the scene's light values; the copy tone-maps it as the canvas would, with the background (left clear) put back in its screen colour
-const insetRT = {},
-  blitScene = new THREE.Scene(),
-  blit = new THREE.Mesh(
-    new THREE.PlaneGeometry(2, 2),
-    new THREE.ShaderMaterial({
-      uniforms: { tex: { value: null }, bg: { value: sc.background.clone().convertLinearToSRGB() } },
-      depthTest: false,
-      depthWrite: false,
-      vertexShader: "varying vec2 v; void main(){ v = uv; gl_Position = vec4(position.xy, 0., 1.); }",
-      fragmentShader: `uniform sampler2D tex; uniform vec3 bg; varying vec2 v;
-  void main(){ vec4 c = texture2D(tex, v); gl_FragColor = vec4(c.a > .004 ? c.rgb / c.a : vec3(0.), 1.);
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-  gl_FragColor.rgb = mix(bg, gl_FragColor.rgb, clamp(c.a, 0., 1.)); }`,
-    }),
-  );
-blit.frustumCulled = false;
-blitScene.add(blit);
-const clearCol = new THREE.Color();
-function makeInsets() {
-  CAMS.forEach(([n]) => {
-    if (n === "thermal") return;
-    insetRT[n]?.dispose();
-    insetRT[n] = new THREE.WebGLRenderTarget(Math.round(camW * PR), Math.round(camH * PR), { type: THREE.HalfFloatType, samples: devicePixelRatio < 1.5 ? 4 : 0 });
-  });
-  insetDirty = thermDirty = true;
-}
-function toInset(n) {
-  const b = bodies[n],
-    bg = sc.background,
-    ca = r.getClearAlpha();
-  r.getClearColor(clearCol);
-  b.visible = false;
-  sc.background = null;
-  r.setClearColor(0x000000, 0);
-  r.setRenderTarget(insetRT[n]);
-  r.render(sc, cams[n]);
-  r.setRenderTarget(null);
-  r.setClearColor(clearCol, ca);
-  sc.background = bg;
-  b.visible = true;
-}
 // where inset i sits: x and y from the canvas's bottom left (for WebGL), and its top in page terms (for the boxes)
 const insetAt = (i) => {
     const col = i % 2,
@@ -2700,7 +2766,6 @@ function viewSig() {
 }
 let lastObj = NaN,
   lastView = NaN,
-  insetDirty = true,
   thermDirty = true,
   slowT = 0,
   slowMs = 16,
@@ -2732,7 +2797,7 @@ function resize() {
   bx.width = CW * devicePixelRatio;
   bx.height = CH_ * devicePixelRatio;
   Object.assign(bx.style, { width: CW + "px", height: CH_ + "px" });
-  makeInsets();
+  thermDirty = true;
   camRect = null;
 }
 addEventListener("resize", resize);
@@ -2929,6 +2994,7 @@ function frame(now) {
   });
   if (held) held.o.matrix.copy(T.tcp).multiply(held.off);
   physics(dt);
+  stepJob(jobs[0]?.then ? 8 : 4); // a grip check: a little each frame (one someone is waiting on gets more)
   const GM = T.tcp.clone().multiply(GRIPCAM_LOCAL);
   bodies.gripper.matrix.copy(GM);
   cams.gripper.matrix.copy(GM);
@@ -2963,37 +3029,30 @@ function frame(now) {
   zoneK = Math.max(0, zoneK - dt);
   zone.material.opacity = drag ? 0.2 : 0.2 * clamp(zoneK, 0, 1);
   if (sel) {
-    marker.position.x = sel.x;
-    marker.position.y = sel.y;
+    const e = sel.o.matrix.elements; // under the tool where it is now: while dragged it trails the pointer (its speed is capped), and the circle goes with the tool
+    marker.position.x = e[12];
+    marker.position.y = e[13];
     marker.visible = sel.state === "mat" && (drag || zoneK > 0 || hover === sel);
   }
   setIf($("dance"), "disabled", busy());
+  if (!busy()) S.home = false;
+  setIf($("home"), "disabled", !busy() || S.home);
+  setIf($("home"), "textContent", S.home ? "🏠 Going home next" : "🏠 Go home");
   ctl.update();
   sc.updateMatrixWorld(true);
-  // draw only what changed: nothing moved and the view is the same, so the canvas keeps its last picture.
-  // The shadows and the camera insets are redrawn when something moved (not when only the main view turns: the insets are kept and copied back)
+  // draw only when something changed: nothing moved and the view is the same, so the canvas keeps its last picture.
+  // A frame that draws draws it all (the browser keeps no part of the last one); the shadows and the thermal picture only when something moved
   const os = sceneSig(),
     vs = viewSig(),
     moved = os !== lastObj;
   if (moved) {
     lastObj = os;
     r.shadowMap.needsUpdate = true;
-    insetDirty = thermDirty = true;
+    thermDirty = true;
   }
-  const insetNow = camsOn && insetDirty,
-    thermNow = camsOn && thermDirty,
-    draw = moved || vs !== lastView || insetNow || thermNow;
+  const thermNow = camsOn && thermDirty,
+    draw = moved || vs !== lastView || thermNow;
   lastView = vs;
-  if (insetNow) {
-    insetDirty = false;
-    CAMS.forEach(([n]) => n !== "thermal" && toInset(n));
-  }
-  if (thermNow) {
-    thermDirty = false;
-    bodies.thermal.visible = bodies.side.visible = false;
-    renderThermal();
-    bodies.thermal.visible = bodies.side.visible = true;
-  }
   if (draw) {
     r.setScissorTest(false);
     r.setViewport(0, 0, CW, CH_);
@@ -3009,6 +3068,13 @@ function frame(now) {
       r.render(sc, rideCam);
       b.visible = true;
     } else r.render(sc, cam);
+    if (thermNow) {
+      // after the main view: that render took the shadows, with every camera body in them
+      thermDirty = false;
+      bodies.thermal.visible = bodies.side.visible = false;
+      renderThermal();
+      bodies.thermal.visible = bodies.side.visible = true;
+    }
     if (camsOn) {
       r.setScissorTest(true);
       CAMS.forEach(([n], i) => {
@@ -3017,8 +3083,10 @@ function frame(now) {
         r.setScissor(x, y, camW, camH);
         if (n === "thermal") r.render(quadScene, quadCam);
         else {
-          blit.material.uniforms.tex.value = insetRT[n].texture;
-          r.render(blitScene, quadCam);
+          const b = bodies[n];
+          b.visible = false;
+          r.render(sc, cams[n]);
+          b.visible = true;
         }
       });
       r.setScissorTest(false);
@@ -3028,7 +3096,7 @@ function frame(now) {
   const bv = [];
   if (camsOn) bv.push([cams.overhead, ...insetBox(0), camW, camH]);
   if (view === "top" && mainBoxes) bv.push([rideCam, 0, 0, CW, CH_, true]);
-  drawBoxes(bv, draw || insetNow);
+  drawBoxes(bv, draw);
 requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
