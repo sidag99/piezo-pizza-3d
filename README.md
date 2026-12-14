@@ -14,5 +14,4 @@ To put it on a website: copy this whole folder as-is (static files only, ~4 MB o
 - ElRobot arm meshes (assets/*.stl) and kinematics: NormaCore, norma-core, MIT License, Copyright (c) 2026 NormaCore
 - three.js 0.160 (MIT), loaded from unpkg: renderer, STLLoader, OrbitControls
 - cannon-es 0.20 (MIT), loaded from unpkg: rigid-body physics for the tools (collisions, stacking, falling)
-- Arm meshes reduced for the web (11 MB to 4 MB) with fast-simplification (MIT, pyvista), a build-time step only
 - Pick poses solved offline with the arm's own IK (elrobot-ik-api, placo); the dance follows the arm's DANCE_KEYS
