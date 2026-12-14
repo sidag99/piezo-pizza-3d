@@ -1606,7 +1606,9 @@ function tidyGo([todo, next]) {
 function intoBox(it, P) {
   // carry it over a free spot in the box (lying along the box, flat as it was picked), down, open, up; then the next one
   const n = items.filter((i) => i !== it && inBox(i)).length,
-    [su, sv] = SLOTS[n % SLOTS.length],
+    [su0, sv] = SLOTS[n % SLOTS.length],
+    room = Math.max(0, BOX.L / 2 - 0.006 - (it.lb.x1 - it.lb.x0) / 2), // a long tool goes nearer the middle: never over an end wall
+    su = clamp(su0, -room, room),
     layer = Math.floor(n / SLOTS.length);
   const c = Math.cos(BOX.a),
     s_ = Math.sin(BOX.a),
@@ -2077,16 +2079,15 @@ function putBack(it) {
   tween(0.5, (k) => (it.spawn = k));
 }
 // picked up out of the hand-over tray by the pointer: back in the physics, lying flat as it lay in the tray, on the nearest bit of mat under the pointer (the tray is just off the mat's near edge), from where it is dragged as any tool
-function fromTray(it, at) {
+function fromTray(it) {
+  // out of the tray where it lies (no jump): the drag lifts it over the rim and glides it to the pointer
   inTray.splice(inTray.indexOf(it), 1);
-  const e = it.o.matrix.elements,
-    yaw = Math.atan2(e[1], e[0]),
-    [x, y] = keepOnMat(at.x, at.y);
+  const e = it.o.matrix.elements;
   it.state = "mat";
   it.frozen = false;
   setKind(it, false);
   if (!world.bodies.includes(it.body)) world.addBody(it.body);
-  place(it, x, y, yaw, restZ({ ...it, x, y, yaw }, others(it)) + 0.002);
+  place(it, e[12], e[13], Math.atan2(e[1], e[0]), e[14]);
 }
 // someone reaches onto the mat: the supervisor sends STOP while the arm moves (any move but the hand-over); it resumes when the hand is gone
 // each time a new spot in the arm's workspace (its reach zone), from a new side, at a new height, hovering over the tools
@@ -2320,8 +2321,12 @@ stage.addEventListener("pointermove", (e) => {
     const it = press.it;
     press = null;
     if (it.state !== "tray") return;
-    fromTray(it, hitP); // out of the tray, under the pointer
+    fromTray(it);
     grabTool(it);
+    drag.tray = true; // lift it out over the rim first
+    const [x, y] = keepOnMat(hitP.x + drag.dx, hitP.y + drag.dy);
+    Object.assign(drag, { x, y });
+    lift(it);
     return;
   }
   if (drag) {
@@ -2347,6 +2352,7 @@ addEventListener("pointerup", () => {
   } // only clicked: it stays in the tray
   if (!drag) return;
   const it = drag.it;
+  if (drag.tray) place(it, drag.x, drag.y, drag.yaw, drag.z - 0.004); // let go while still over the tray: it lands where it was headed, on the mat
   Object.assign(it, { x: drag.x, y: drag.y, yaw: drag.yaw, z: drag.z - 0.004, plan: undefined });
   drag = null;
   ctl.enabled = !RIDE[view];
@@ -2437,6 +2443,7 @@ const handBody = new CANNON.Body({ type: CANNON.Body.KINEMATIC, allowSleep: fals
 handBody.addShape(new CANNON.Box(new CANNON.Vec3(0.045, 0.085, 0.013)), new CANNON.Vec3(0, 0.035, 0));
 handBody.addShape(new CANNON.Box(new CANNON.Vec3(0.035, 0.18, 0.03)), new CANNON.Vec3(0, -0.035 - 0.19 * Math.cos(0.32), 0.19 * Math.sin(0.32)), new CANNON.Quaternion().setFromEuler(-0.32, 0, 0)); // the forearm, rising from the wrist
 handBody.collisionFilterMask = ~1; // the tools only (not the static floor and walls, group 1)
+const TB = new THREE.Box3();
 const SEE = 0.01; // a tool counts as moved (re-plan its pick) past 1 cm or ~3°
 function physics(dt) {
   armBodies.forEach(({ b, p, ctr, rad }) => {
@@ -2450,7 +2457,23 @@ function physics(dt) {
   }
   if (handBody.inWorld) drive(handBody, intruder.matrix, dt);
   if (held) drive(held.body, bodyM(held, held.o.matrix), dt);
-  if (drag) drive(drag.it.body, bodyM(drag.it, new THREE.Matrix4().makeRotationZ(drag.yaw).setPosition(drag.x, drag.y, drag.z)), dt, 0.6); // the dragged tool follows the pointer at a sane speed
+  if (drag) {
+    let { x, y, z } = drag;
+    if (drag.tray) {
+      // just out of the hand-over tray: straight up over its rim, then along to the pointer
+      const e = drag.it.o.matrix.elements,
+        up = TR.H + 0.012,
+        bb = TB.setFromObject(drag.it.o),
+        m = TR.t + 0.004; // clear of the rim
+      if (bb.min.x > TR.x + TR.L / 2 + m || bb.max.x < TR.x - TR.L / 2 - m || bb.min.y > TR.y + TR.W / 2 + m || bb.max.y < TR.y - TR.W / 2 - m)
+        drag.tray = false; // clear of the tray: from here it settles onto the mat as it goes
+      else {
+        z = Math.max(z, up);
+        if (e[14] < up - 0.004) [x, y] = [e[12], e[13]]; // still below the rim: straight up first
+      }
+    }
+    drive(drag.it.body, bodyM(drag.it, new THREE.Matrix4().makeRotationZ(drag.yaw).setPosition(x, y, z)), dt, 0.6); // the dragged tool follows the pointer at a sane speed
+  }
   items.forEach((it) => {
     if (it.frozen && it.state === "mat") {
       it.body.velocity.setZero();
