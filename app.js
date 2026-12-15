@@ -2270,11 +2270,12 @@ function flash(it) {
 }
 const others = (it) => items.filter((i) => i.state === "mat" && i !== it);
 function lift(it) {
-  drag.z = restZ({ ...it, x: drag.x, y: drag.y, yaw: drag.yaw }, others(it)) + 0.004;
+  drag.z = restZ({ ...it, x: drag.x, y: drag.y, yaw: drag.yaw }, drag.under) + 0.004;
 } // a dragged tool glides just over whatever is under it
 function turn(it, da) {
   sel = it;
   if (drag) {
+    if (blocked(it, drag.x, drag.y, drag.yaw + da)) return; // would swing into a wall
     drag.yaw += da;
     lift(it);
     Object.assign(it, { yaw: drag.yaw, plan: undefined });
@@ -2308,6 +2309,8 @@ stage.addEventListener(
 );
 function grabTool(it) {
   drag = { it, dx: it.x - hitP.x, dy: it.y - hitP.y, x: it.x, y: it.y, yaw: it.yaw };
+  drag.out = WALLS.find((w) => overlap(it, w)); // starting in the tray or the box: up over its rim first
+  drag.under = others(it).filter((o) => !(o.z > it.z + 0.003 && overlap(it, o))); // what lies on top of it now isn't something to climb over: it slides out from under (and what was on it drops)
   lift(it);
   setKind(it, true);
   sel = it;
@@ -2322,8 +2325,7 @@ stage.addEventListener("pointermove", (e) => {
     press = null;
     if (it.state !== "tray") return;
     fromTray(it);
-    grabTool(it);
-    drag.tray = true; // lift it out over the rim first
+    grabTool(it); // it starts in the tray: lifted out over the rim
     const [x, y] = keepOnMat(hitP.x + drag.dx, hitP.y + drag.dy);
     Object.assign(drag, { x, y });
     lift(it);
@@ -2332,10 +2334,17 @@ stage.addEventListener("pointermove", (e) => {
   if (drag) {
     aim(e);
     if (!ray.ray.intersectPlane(table0, hitP)) return;
-    const [x, y] = keepOnMat(hitP.x + drag.dx, hitP.y + drag.dy);
+    let [x, y] = keepOnMat(hitP.x + drag.dx, hitP.y + drag.dy);
+    const it = drag.it;
+    if (blocked(it, x, y, drag.yaw)) {
+      // into a wall: slide along it, or stay put
+      if (!blocked(it, x, drag.y, drag.yaw)) y = drag.y;
+      else if (!blocked(it, drag.x, y, drag.yaw)) x = drag.x;
+      else return;
+    }
     Object.assign(drag, { x, y });
-    lift(drag.it);
-    Object.assign(drag.it, { x, y });
+    lift(it);
+    Object.assign(it, { x, y });
     judge(drag.it, false);
     return;
   }
@@ -2352,7 +2361,7 @@ addEventListener("pointerup", () => {
   } // only clicked: it stays in the tray
   if (!drag) return;
   const it = drag.it;
-  if (drag.tray) place(it, drag.x, drag.y, drag.yaw, drag.z - 0.004); // let go while still over the tray: it lands where it was headed, on the mat
+  if (drag.out) place(it, drag.x, drag.y, drag.yaw, drag.z - 0.004); // let go while still over the tray or box: it lands where it was headed
   Object.assign(it, { x: drag.x, y: drag.y, yaw: drag.yaw, z: drag.z - 0.004, plan: undefined });
   drag = null;
   ctl.enabled = !RIDE[view];
@@ -2443,7 +2452,16 @@ const handBody = new CANNON.Body({ type: CANNON.Body.KINEMATIC, allowSleep: fals
 handBody.addShape(new CANNON.Box(new CANNON.Vec3(0.045, 0.085, 0.013)), new CANNON.Vec3(0, 0.035, 0));
 handBody.addShape(new CANNON.Box(new CANNON.Vec3(0.035, 0.18, 0.03)), new CANNON.Vec3(0, -0.035 - 0.19 * Math.cos(0.32), 0.19 * Math.sin(0.32)), new CANNON.Quaternion().setFromEuler(-0.32, 0, 0)); // the forearm, rising from the wrist
 handBody.collisionFilterMask = ~1; // the tools only (not the static floor and walls, group 1)
-const TB = new THREE.Box3();
+// the fixed things a dragged tool can't go through: the tray's and the box's outer walls (a held tool is kinematic, so the physics wouldn't stop it)
+const WALLS = [
+  { x: TR.x, y: TR.y, yaw: 0, lb: { x0: -TR.L / 2 - TR.t, x1: TR.L / 2 + TR.t, y0: -TR.W / 2 - TR.t, y1: TR.W / 2 + TR.t, h: TR.H } },
+  { x: BOX.x, y: BOX.y, yaw: BOX.a, lb: { x0: -BOX.L / 2 - BOX.t, x1: BOX.L / 2 + BOX.t, y0: -BOX.W / 2 - BOX.t, y1: BOX.W / 2 + BOX.t, h: BOX.H } },
+];
+const blocked = (it, x, y, yaw) => WALLS.some((w) => w !== drag?.out && overlap({ ...it, x, y, yaw }, w, 0.002));
+const nowPose = (it) => {
+  const e = it.o.matrix.elements;
+  return { ...it, x: e[12], y: e[13], yaw: Math.atan2(e[1], e[0]) };
+};
 const SEE = 0.01; // a tool counts as moved (re-plan its pick) past 1 cm or ~3°
 function physics(dt) {
   armBodies.forEach(({ b, p, ctr, rad }) => {
@@ -2459,17 +2477,14 @@ function physics(dt) {
   if (held) drive(held.body, bodyM(held, held.o.matrix), dt);
   if (drag) {
     let { x, y, z } = drag;
-    if (drag.tray) {
-      // just out of the hand-over tray: straight up over its rim, then along to the pointer
-      const e = drag.it.o.matrix.elements,
-        up = TR.H + 0.012,
-        bb = TB.setFromObject(drag.it.o),
-        m = TR.t + 0.004; // clear of the rim
-      if (bb.min.x > TR.x + TR.L / 2 + m || bb.max.x < TR.x - TR.L / 2 - m || bb.min.y > TR.y + TR.W / 2 + m || bb.max.y < TR.y - TR.W / 2 - m)
-        drag.tray = false; // clear of the tray: from here it settles onto the mat as it goes
+    if (drag.out) {
+      // starting in the tray or the box: straight up over its rim, then along to the pointer
+      const cur = nowPose(drag.it),
+        up = drag.out.lb.h + 0.012;
+      if (!overlap(cur, drag.out, 0.004)) drag.out = null; // clear of it: from here it settles as it goes
       else {
         z = Math.max(z, up);
-        if (e[14] < up - 0.004) [x, y] = [e[12], e[13]]; // still below the rim: straight up first
+        if (drag.it.o.matrix.elements[14] < up - 0.004) [x, y] = [cur.x, cur.y]; // still below the rim: straight up first
       }
     }
     drive(drag.it.body, bodyM(drag.it, new THREE.Matrix4().makeRotationZ(drag.yaw).setPosition(x, y, z)), dt, 0.6); // the dragged tool follows the pointer at a sane speed
