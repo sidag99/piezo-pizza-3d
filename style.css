@@ -27,11 +27,14 @@ body {
 #app {
   display: grid;
   grid-template-columns: 1fr 340px;
+  grid-template-rows: minmax(0, 1fr); /* the row follows the window, never the 3D canvas, so the view can shrink again */
   height: 100%;
 }
 #stage {
   position: relative;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 #stage canvas {
   display: block;
