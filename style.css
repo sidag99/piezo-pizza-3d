@@ -96,6 +96,9 @@ h1 span {
 #safety.STOP {
   background: var(--stop);
 }
+#safety .st {
+  color: #fff;
+}
 #safety .sub {
   color: #fff;
   opacity: 0.9;
@@ -378,17 +381,13 @@ button.on {
     display: none;
   }
   #safety {
-    display: flex;
-    align-items: baseline;
-    justify-content: center;
-    gap: 10px;
-    padding: 6px 10px;
+    padding: 6px 10px 7px;
   }
   #safety .lab {
-    margin: 0;
+    display: none;
   }
   #safety .st {
-    font-size: 26px;
+    font-size: 30px;
   }
   .card {
     padding: 7px 10px;

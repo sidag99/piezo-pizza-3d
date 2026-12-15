@@ -10,7 +10,8 @@ const ROBOT = await (await fetch("robot.json")).json(),
 // ---------------- renderer, scene, light ----------------
 // on a retina screen the pixels are already small: 4x antialiasing there would cost a lot of memory (the canvas held 4 times over) for little to see
 const r = new THREE.WebGLRenderer({ antialias: devicePixelRatio < 1.5 });
-let PR = Math.min(1.5, devicePixelRatio); // 1.5 on a retina screen: sharp still, with about half the pixels of 2. Lowered at run time if frames come too slowly (see frame())
+// a pixel budget: 1.5 a point on a laptop's retina screen (sharp still, about half the pixels of 2); a phone's small screen gets its full density in the same budget. Lowered at run time if frames come too slowly (see frame())
+let PR = Math.min(devicePixelRatio, Math.max(1.5, Math.sqrt((1440 * 900 * 2.25) / (innerWidth * innerHeight))));
 r.setPixelRatio(PR);
 r.shadowMap.enabled = true;
 r.shadowMap.autoUpdate = false;
@@ -2762,10 +2763,12 @@ function setView(v) {
     });
   }
 }
-VIEWS.filter(([v]) => !RIDE[v]).forEach(([v, t]) => {
+// the free view's button; the cameras' buttons only show when their insets are hidden (a narrow screen), as there is then no other way to them
+VIEWS.forEach(([v, t]) => {
   const b = document.createElement("button");
   b.textContent = t;
   b.dataset.v = v;
+  if (RIDE[v]) b.className = "ride";
   b.onclick = () => setView(v);
   $("views").appendChild(b);
 });
@@ -2837,6 +2840,7 @@ function resize() {
   CAMS.forEach(([n]) => Object.assign($("c_" + n).style, { width: camW + "px", height: camH + "px" }));
   camsOn = CW > 480;
   $("cams").style.display = camsOn ? "" : "none"; // the camera insets, unless the stage is too narrow for them
+  document.querySelectorAll("#views .ride").forEach((b) => (b.hidden = camsOn));
   bx.width = CW * devicePixelRatio;
   bx.height = CH_ * devicePixelRatio;
   Object.assign(bx.style, { width: CW + "px", height: CH_ + "px" });
@@ -3102,8 +3106,10 @@ function frame(now) {
     if (RIDE[view]) {
       const c = cams[RIDE[view]];
       rideCam.matrix.copy(c.matrix);
-      rideCam.fov = c.fov;
       rideCam.aspect = CW / CH_;
+      // a tall stage (a phone) keeps the camera's whole width in view, rather than a slice of its middle
+      const hw = Math.tan(((c.fov / 2) * Math.PI) / 180) * c.aspect;
+      rideCam.fov = Math.max(c.fov, (2 * Math.atan(hw / rideCam.aspect) * 180) / Math.PI);
       rideCam.updateProjectionMatrix();
       rideCam.updateMatrixWorld(true);
       const b = bodies[RIDE[view]];
