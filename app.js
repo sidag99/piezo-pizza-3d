@@ -1076,7 +1076,7 @@ function ui(o) {
     say(o.says);
   }
 }
-// ---------------- sound: a quiet motor whir that follows how fast the joints turn, and the arm's lines in the browser's own voice (off until clicked: browsers need a click first) ----------------
+// ---------------- sound: a quiet motor whir that follows how fast the joints turn, and the arm's lines as recorded clips (off until clicked: browsers need a click first) ----------------
 let snd = null,
   soundOn = false,
   whir = 0,
@@ -1124,25 +1124,59 @@ function soundFrame() {
   snd.o.frequency.setTargetAtTime(65 + 150 * k, t, 0.08);
   snd.bp.frequency.setTargetAtTime(240 + 760 * k, t, 0.08);
 }
-function say(text) {
-  if (!soundOn || drag || !("speechSynthesis" in window)) return;
-  speechSynthesis.cancel();
-  if (!voice) {
-    pending = text;
-    return;
-  } // the browser hasn't listed its voices yet: speak once it has, in the same voice as every other line
-  const u = new SpeechSynthesisUtterance(text.replace(/[“”"]/g, ""));
-  u.voice = voice;
-  u.rate = 1.05;
-  u.pitch = 0.8;
-  u.onstart = () => {
-    talking = true;
-    try {
-      rec?.abort();
-    } catch (e) {}
-  }; // the mic is off while the arm talks: it must not hear itself
-  u.onend = u.onerror = () => {
-    talking = false;
+// every line is a recorded clip (assets/voice, named after its words): the browsers' live speech clicked at the end of each line in Firefox
+const clips = new Map(); // file name -> its decoded audio
+const clipOf = (text) => {
+  const name = (/^\W*All tidy, but/.test(text) ? "All tidy, but I couldn't reach everything" : text) // the screen names the tools left over, the voice doesn't
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!clips.has(name))
+    clips.set(
+      name,
+      fetch(`assets/voice/${name}.mp3`)
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`no clip: ${name}`))))
+        .then((b) => snd.ac.decodeAudioData(b))
+        .catch((e) => {
+          clips.delete(name); // try again next time
+          console.warn(e.message);
+        }),
+    );
+  return clips.get(name);
+};
+let talking = null, // the clip playing now
+  sayN = 0,
+  quietAt = 0;
+function hush() {
+  sayN++; // a clip still loading is dropped too
+  if (!talking) return;
+  const { src, g } = talking,
+    t = snd.ac.currentTime;
+  g.gain.setTargetAtTime(0, t, 0.015); // fade out: cutting a sound off mid-wave is a click of its own
+  src.stop(t + 0.1);
+}
+async function say(text) {
+  if (!soundOn || drag) return;
+  hush();
+  const n = sayN,
+    buf = await clipOf(text);
+  if (!buf || n !== sayN || !soundOn) return;
+  const src = snd.ac.createBufferSource(),
+    g = snd.ac.createGain(),
+    me = { src, g };
+  src.buffer = buf;
+  src.connect(g);
+  g.connect(snd.ac.destination);
+  g.gain.setValueAtTime(0, snd.ac.currentTime);
+  g.gain.linearRampToValueAtTime(1, snd.ac.currentTime + 0.005); // some clips start mid-sound
+  talking = me;
+  try {
+    rec?.abort();
+  } catch (e) {} // the mic is off while the arm talks: it must not hear itself
+  src.onended = () => {
+    if (talking !== me) return; // the next line has already started
+    talking = null;
     quietAt = performance.now();
     setTimeout(() => {
       if (micOn && !talking)
@@ -1151,29 +1185,7 @@ function say(text) {
         } catch (e) {}
     }, 700);
   };
-  speechSynthesis.speak(u);
-}
-let talking = false,
-  quietAt = 0;
-// one voice for everything: picked once, a British English voice built into the computer (the browser's online voices can drop out or differ), else any English one
-let voice = null,
-  pending = null;
-function pickVoice() {
-  if (voice || !("speechSynthesis" in window)) return;
-  const vs = speechSynthesis.getVoices();
-  if (!vs.length) return;
-  const en = vs.filter((v) => /^en/i.test(v.lang)),
-    gb = en.filter((v) => /^en[-_]GB/i.test(v.lang));
-  voice = gb.find((v) => v.localService) || en.find((v) => v.localService) || gb[0] || en[0] || vs[0];
-  if (pending) {
-    const t = pending;
-    pending = null;
-    say(t);
-  }
-}
-if ("speechSynthesis" in window) {
-  pickVoice();
-  speechSynthesis.addEventListener("voiceschanged", pickVoice);
+  src.start();
 }
 // the grip: straight down like the real arm first; further out it tilts the gripper outwards (up to 50°) and/or takes a long tool near its end nearer the arm
 const tiltT = (x, y, z, yaw, tilt) => {
@@ -1356,6 +1368,7 @@ function stepJob(ms) {
 let detN = 0;
 const found = (it) => detN - (it.seenN ?? -1e9) < 24; // boxed under its own name in the last 24 camera frames (~0.4 s)
 const short = (P) => P.label.replace(/ \(.*/, "").toLowerCase();
+const many = (P) => /cutters|forceps/i.test(P.label); // "the side cutters are", "move them"
 function pick(it, tries = 0) {
   if (tries && S.home) {
     mode = "home";
@@ -1364,7 +1377,7 @@ function pick(it, tries = 0) {
   } // "Go home" pressed: no second try
   if (tries > 1 || it.state !== "mat") {
     goHome();
-    call(() => ui({ says: `“I couldn't get the ${short(it.P)}. Can you check where it is?”` }));
+    call(() => ui({ says: `“I couldn't get the ${short(it.P)}. Can you check where ${many(it.P) ? "they are" : "it is"}?”` }));
     return;
   }
   if (!tries && !found(it)) {
@@ -1375,7 +1388,7 @@ function pick(it, tries = 0) {
   const pl = plan(it); // fresh, for exactly where it lies now: the kept plan allows 1 cm or 3° of drift, and a pencil gripped near its end misses by then
   if (!pl && tries) {
     goHome();
-    call(() => ui({ says: `“I can't get the ${short(it.P)} now. Can you move it closer?”` }));
+    call(() => ui({ says: `“I can't get the ${short(it.P)} now. Can you move ${many(it.P) ? "them" : "it"} closer?”` }));
     return;
   }
   if (!pl && it.why === "turn" && it.tryLean && Math.random() < S.fails) {
@@ -1387,8 +1400,8 @@ function pick(it, tries = 0) {
       heard: `“Robot, ${short(it.P)} please”`,
       says:
         it.why === "turn"
-          ? `“To reach the ${short(it.P)} out there, turn it to point at me, or move it closer”`
-          : `“The ${short(it.P)} is too far for me. Can you move it closer?”`,
+          ? `“To reach the ${short(it.P)} out there, turn ${many(it.P) ? "them" : "it"} to point at me, or move ${many(it.P) ? "them" : "it"} closer”`
+          : `“The ${short(it.P)} ${many(it.P) ? "are" : "is"} too far for me. Can you move ${many(it.P) ? "them" : "it"} closer?”`,
     });
     flash(it);
     return;
@@ -1595,7 +1608,7 @@ function tidyGo([todo, next]) {
     const left = todo.map((i) => short(i.P)),
       list = left.length > 1 ? left.slice(0, -1).join(", ") + " and " + left.at(-1) : left[0];
     goHome();
-    call(() => ui({ says: left.length ? `“All tidy, but the ${list} ${left.length > 1 ? "are" : "is"} out of my reach”` : "“All tidy!”" }));
+    call(() => ui({ says: left.length ? `“All tidy, but the ${list} ${left.length > 1 || many(todo[0].P) ? "are" : "is"} out of my reach”` : "“All tidy!”" }));
     return;
   }
   call(() => ui({ armsub: next.P.label, says: `“The ${short(next.P)}”` }));
@@ -2586,11 +2599,15 @@ $("estop").onclick = toggleStop;
 $("sound").onclick = () => {
   soundOn = !soundOn;
   if (soundOn && !snd) soundInit();
-  if (snd?.ac.state === "suspended") snd.ac.resume();
+  clearTimeout(snd.off);
+  if (soundOn) snd.ac.resume();
+  else {
+    hush();
+    snd.off = setTimeout(() => snd.ac.suspend(), 500); // once it has faded out, let go of the speakers: off means nothing is playing at all
+  }
   $("sound").classList.toggle("on", soundOn);
   $("sound").textContent = soundOn ? "🔊 Sound: on" : "🔇 Sound: off";
   if (soundOn) say(lastSays || "“Ready when you are”");
-  else speechSynthesis?.cancel();
 };
 $("tidy").onclick = () => {
   if (!busy()) tidy();
@@ -2658,7 +2675,7 @@ function heardVoice(raw) {
       return;
     }
     if (it.state !== "mat") {
-      ui({ heard: `“${raw}”`, says: it.state === "tray" ? `“The ${short(it.P)} is in the tray”` : `“The ${short(it.P)} isn't on the mat”` });
+      ui({ heard: `“${raw}”`, says: it.state === "tray" ? `“The ${short(it.P)} ${many(it.P) ? "are" : "is"} in the tray”` : `“The ${short(it.P)} ${many(it.P) ? "aren't" : "isn't"} on the mat”` });
       return;
     }
     if (busy()) {
@@ -2677,7 +2694,7 @@ function micStart() {
   rec.onresult = (e) => {
     const r = e.results[e.results.length - 1];
     const t = r[0].transcript.trim();
-    if (!r.isFinal || !t || talking || speechSynthesis.speaking || performance.now() - quietAt < 1500 || echo(t)) return;
+    if (!r.isFinal || !t || talking || performance.now() - quietAt < 1500 || echo(t)) return;
     heardVoice(t);
   }; // skip what the arm itself said, and the tail end of it
   rec.onerror = (e) => {

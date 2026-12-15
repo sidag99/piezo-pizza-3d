@@ -109,7 +109,7 @@ The insets show what the robot's cameras would see. Click one to look through th
 | Drag a tool | Move it around the mat. Scroll or press Q/E over a tool to turn it. |
 | Drag elsewhere / scroll / right-drag | Orbit, zoom and pan the 3D view. |
 | Click a camera inset | Ride along with that camera. **Free 360°** goes back to the orbit view. |
-| 🔇 **Sound** | Motor whir and spoken replies. |
+| 🔇 **Sound** | Motor whir and spoken replies (recorded clips, so they sound the same in every browser). |
 
 Voice commands are matched by plain word rules, as on the real robot: tool names (and synonyms
 such as "wrench", "allen key", "tweezers"), "stop", "resume", "slow", "normal speed", "tidy up",
@@ -161,4 +161,5 @@ Then open http://127.0.0.1:8011/. To host it, copy the folder as-is (static file
 - [three.js](https://threejs.org/) 0.160 (MIT), loaded from unpkg: renderer, STLLoader, OrbitControls
 - [cannon-es](https://github.com/pmndrs/cannon-es) 0.20 (MIT), loaded from unpkg: rigid-body physics for the tools (collisions, stacking, falling)
 - Pick poses solved offline with the arm's own IK (elrobot-ik-api, placo); the dance follows the arm's DANCE_KEYS
+- Spoken replies (`assets/voice/*.mp3`): AI voice, generated with [ElevenLabs](https://elevenlabs.io) (Multilingual v2, the real robot's voice)
 - The real robot's libraries and models are credited in the [hackathon repository](https://github.com/sidag99/ka-ignite-piezo-pizza#credits)
