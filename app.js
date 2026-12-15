@@ -22,9 +22,15 @@ sc.background = new THREE.Color("#e3e6ea");
 sc.fog = new THREE.Fog(sc.background, 1.6, 3.4);
 const cam = new THREE.PerspectiveCamera(34, 1, 0.01, 6);
 cam.up.set(0, 0, 1);
-cam.position.set(0.62, -1.22, 0.78);
+// the opening view: from the front for a wide screen; from higher up for a tall one (a phone), so the mat fills it rather than the sky
+const tall = () => stage.clientWidth < stage.clientHeight * 0.95;
+const homeView = () =>
+  tall()
+    ? [new THREE.Vector3(0.33, -1.08, 1.2), new THREE.Vector3(0.23, -0.06, 0)]
+    : [new THREE.Vector3(0.62, -1.22, 0.78), new THREE.Vector3(0.14, -0.03, 0.19)];
+cam.position.copy(homeView()[0]);
 const ctl = new OrbitControls(cam, r.domElement);
-ctl.target.set(0.14, -0.03, 0.19);
+ctl.target.copy(homeView()[1]);
 ctl.maxPolarAngle = 1.5;
 ctl.minDistance = 0.25;
 ctl.maxDistance = 2.2;
@@ -2748,8 +2754,7 @@ function setView(v) {
   if (v === "free") {
     const p0 = cam.position.clone(),
       t0 = ctl.target.clone(),
-      P1 = new THREE.Vector3(0.62, -1.22, 0.78),
-      T1 = new THREE.Vector3(0.14, -0.03, 0.19);
+      [P1, T1] = homeView();
     tween(0.9, (k) => {
       const e = smooth(k);
       cam.position.lerpVectors(p0, P1, e);
